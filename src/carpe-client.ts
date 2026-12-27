@@ -31,6 +31,8 @@ export interface RequestOptions {
   path: string
   query?: Record<string, string | number | boolean | undefined>
   json?: unknown
+  /** JSON already serialized, instead of `json`. */
+  body?: string
   form?: FormData
   auth: AuthKind
   /** Path of the x402 sibling, used instead of `path` in x402 mode. Absent → unavailable in x402 mode. */
@@ -40,6 +42,45 @@ export interface RequestOptions {
   idempotencyKey?: string
   retry?: RetryKind
   signal?: AbortSignal
+}
+
+/**
+ * A limit on SILENCE, not on duration: `signal` aborts when nothing was heard for `ms`
+ * (`touch` at every sign of life). A clock on the whole exchange cut answers the model
+ * was still writing, after they had been paid for.
+ */
+export class SilenceLimit {
+  private readonly ctl = new AbortController()
+  private readonly timer: NodeJS.Timeout
+  private stopped = false
+
+  constructor(readonly ms: number) {
+    this.timer = setTimeout(() => {
+      this.ctl.abort(
+        new CarpeError({
+          status: 0,
+          code: 'ANSWER_STALLED',
+          message: `Carpe Diem sent nothing for ${Math.round(ms / 1000)} s and the connection was closed. The request may still have been billed — check carpe_usage_history before sending it again.`,
+          hint: 'A model that thinks for minutes sends nothing meanwhile: ask for less (reasoning_effort), or split the request.',
+        }),
+      )
+    }, ms)
+    this.timer.unref()
+  }
+
+  get signal(): AbortSignal {
+    return this.ctl.signal
+  }
+
+  touch(): void {
+    if (!this.stopped && !this.ctl.signal.aborted) this.timer.refresh()
+  }
+
+  /** The exchange is over. */
+  stop(): void {
+    this.stopped = true
+    clearTimeout(this.timer)
+  }
 }
 
 export interface CallMeta {
@@ -231,6 +272,9 @@ export class PublicReadCache {
   }
 }
 
+/** Outside the class: a closure made in a method would hold on to its `this`. */
+const holding = (token: string | undefined): BearerSource => () => token
+
 export class CarpeClient {
   readonly mode: PaymentMode
   private readonly userAgent: string
@@ -269,6 +313,15 @@ export class CarpeClient {
 
   get x402Session(): X402Session | undefined {
     return this.x402
+  }
+
+  /**
+   * This client with the user's token of now. An answer read after its call has returned must not keep
+   * the session alive in memory, which `userToken` holds on to (remote mode).
+   */
+  detached(): CarpeClient {
+    if (this.mode !== 'oauth') return this
+    return new CarpeClient(this.cfg, undefined, this.fetchImpl, holding(this.userToken?.()), this.onTokenRejected, this.publicCache)
   }
 
   async request(opts: RequestOptions): Promise<CarpeResponse> {
@@ -394,8 +447,8 @@ export class CarpeClient {
 
     let body: BodyInit | undefined
     if (opts.form) body = opts.form
-    else if (opts.json !== undefined) {
-      body = JSON.stringify(opts.json)
+    else if (opts.body !== undefined || opts.json !== undefined) {
+      body = opts.body ?? JSON.stringify(opts.json)
       headers['content-type'] = 'application/json'
     }
     const url = this.buildUrl(path, opts.query)
@@ -423,8 +476,11 @@ export class CarpeClient {
    * POST with an API key and hand back the live body (SSE). A refusal before the
    * stream starts (non-2xx) is thrown as a CarpeError and retried once when the
    * operator certainly did not execute it. A JSON answer is returned as `json`.
+   *
+   * With a `signal`, the caller decides how long to wait: nothing here limits the
+   * whole answer. `onActivity` is called when the headers of an attempt arrive.
    */
-  async openStream(opts: Omit<RequestOptions, 'auth'>): Promise<{ meta: CallMeta; headers: Headers; stream?: ReadableStream<Uint8Array>; json?: unknown }> {
+  async openStream(opts: Omit<RequestOptions, 'auth'> & { onActivity?: () => void }): Promise<{ meta: CallMeta; headers: Headers; stream?: ReadableStream<Uint8Array>; json?: unknown }> {
     const token = this.bearer()
     if (!token) {
       if (this.mode === 'oauth') throw new LocalRefusal('NOT_AUTHENTICATED', 'No signed-in Carpe Diem account for this request.', 'Reconnect the Carpe Diem connector in your client.')
@@ -441,10 +497,11 @@ export class CarpeClient {
       const res = await this.fetchImpl(this.buildUrl(opts.path, opts.query), {
         method: 'POST',
         headers,
-        body: JSON.stringify(opts.json),
+        body: opts.body ?? JSON.stringify(opts.json),
         redirect: 'manual',
-        signal: AbortSignal.timeout(opts.timeoutMs ?? this.cfg.timeoutMs),
+        signal: opts.signal ?? AbortSignal.timeout(opts.timeoutMs ?? this.cfg.timeoutMs),
       })
+      opts.onActivity?.()
       if (res.status >= 300 && res.status < 400) {
         await res.body?.cancel().catch(() => undefined)
         throw new CarpeError({ status: res.status, code: 'REDIRECT_REFUSED', message: 'Refusing to follow a redirect.', notExecuted: true })

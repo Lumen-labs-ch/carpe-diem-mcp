@@ -41,6 +41,7 @@ export const TOOL_ANNOTATIONS: Readonly<Record<string, ToolHints>> = {
 
   // text (paid)
   carpe_chat: OPEN_GENERATE,
+  carpe_chat_status: STATUS,
   carpe_embeddings: OPEN_GENERATE,
   carpe_web_search: OPEN_GENERATE,
   carpe_web_scrape: OPEN_GENERATE,

@@ -39,8 +39,10 @@ export interface RemoteConfig {
   mediaStoreBytes: number
   /** Each user's share of it (stored + reserved), so one user cannot starve the others. */
   mediaStorePerUserBytes: number
-  /** POST /mcp requests of one user being processed at once (beyond: 429). */
+  /** POST /mcp requests of one user being processed at once (beyond: 429); also their chat answers in progress. */
   maxInflightPerUser: number
+  /** Bytes of finished chat answers kept to be read later (see answers.ts); each user has a quarter of it. */
+  answersBytes: number
   /** Request-body bytes being parsed or processed, all users together (beyond: 503). */
   bodyBudgetBytes: number
   /** Each user's share of it (beyond: 429), so one account cannot hold the whole budget. */
@@ -109,6 +111,8 @@ export function loadRemoteConfig(env: NodeJS.ProcessEnv = process.env): RemoteCo
     // The largest output (64 MiB) plus a synchronous call's reservation on top of it.
     mediaStorePerUserBytes: int(env, 'CARPE_MCP_MEDIA_STORE_PER_USER_MB', 128, 64) * 1024 * 1024,
     maxInflightPerUser: int(env, 'CARPE_MCP_MAX_INFLIGHT_PER_USER', 4, 1),
+    // A long answer (10 000 tokens) counts for ~160 KB: room for ~200 of them, ~50 per user.
+    answersBytes: int(env, 'CARPE_MCP_ANSWERS_MB', 32, 4) * 1024 * 1024,
     // At least one request of the largest size. A body being processed holds ~6.7 times its size in memory
     // (measured: ~165 MiB RSS for a 25 MiB transcription, ~210 MiB for a 39 MiB video input): 64 MB is
     // ~430 MiB, what deploy/compose.yml's mem_limit is sized for (deploy/README.md, "Memory").

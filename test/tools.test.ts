@@ -348,6 +348,18 @@ describe('x402 carpe-session', () => {
     await h.close()
   })
 
+  test('a slow answer has the patience of a chat, not that of the other requests, and can be read later too', async () => {
+    const h = await harness(mock.base, { ...env, CARPE_HTTP_TIMEOUT_MS: '1000' }, { x402Deps: deps })
+    const r = await h.call('carpe_chat', { prompt: 'hi', model: 'slow', max_tokens: 10, wait_seconds: 0 })
+    assert.match(r.structured.job_id, /^x402:chat:/)
+    const out = await h.call('carpe_chat_status', { job_id: r.structured.job_id })
+    assert.equal(out.isError, false, out.text)
+    assert.equal(out.structured.content, 'Paid hello')
+    assert.equal(out.structured.cost.source, 'x402')
+    assert.equal((await h.call('carpe_chat_status')).structured.answers[0].characters, 'Paid hello'.length)
+    await h.close()
+  })
+
   test('a challenge naming another payee or asset is never signed', async () => {
     mock.x402.challengeOverride = { payTo: '0x000000000000000000000000000000000000dEaD' }
     const h = await harness(mock.base, env, { x402Deps: deps })

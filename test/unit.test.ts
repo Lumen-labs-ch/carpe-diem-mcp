@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { ConfigError, loadConfig, paymentMode } from '../src/config.js'
 import { errorFromBody, LocalRefusal } from '../src/errors.js'
-import { aggregateChatStream } from '../src/sse.js'
+import { aggregateChatStream, readableReasoning, StreamedAnswer } from '../src/sse.js'
 import { estimateInputTokens, SpendGuard } from '../src/spend-guard.js'
 import { decodeJob, encodeJob, routeInfo } from '../src/tools/context.js'
 import { sniffMime } from '../src/media.js'
@@ -128,6 +128,71 @@ test('sse aggregation: content, tool calls, Carpe usage cost, router comment, in
   assert.equal(a.route?.market, 'antseed')
   await assert.rejects(aggregateChatStream(stream(['data: {"error":{"message":"no market","code":"NO_MARKET"}}\n\n', 'data: [DONE]\n\n']), 1e6), /no market/)
   await assert.rejects(aggregateChatStream(stream(['data: {"choices":[{"index":0,"delta":{"content":"x"}}]}\n\n']), 1e6), /ended before completion/)
+})
+
+test('a streamed answer: whole at any length, readable while it is written, and kept when it breaks', async () => {
+  const answer = new StreamedAnswer()
+  const event = (o: unknown) => new TextEncoder().encode(`data: ${JSON.stringify(o)}\n\n`)
+  const words = Array.from({ length: 1300 }, (_, i) => `é${i} `)
+  words.forEach((content, i) => {
+    answer.push(event({ choices: [{ index: 0, delta: { content } }] }))
+    if (i === 700) assert.equal(answer.content.toString(), words.slice(0, 701).join(''), 'read halfway, nothing lost after')
+  })
+  assert.equal(answer.content.length, words.join('').length)
+  assert.equal((answer.result().completion.choices as any)[0].message.content, words.join(''))
+
+  // The error does not hide the cost that follows it, nor the text before it.
+  const cut = new StreamedAnswer()
+  const body = new ReadableStream<Uint8Array>({
+    start(c) {
+      c.enqueue(event({ choices: [{ index: 0, delta: { content: 'Up to here' } }] }))
+      c.enqueue(event({ error: { message: 'cut', code: 'PROVIDER_STREAM_IDLE' } }))
+      c.enqueue(event({ choices: [], usage: { carpe_cost_usdc_micro: 42 } }))
+      c.close()
+    },
+  })
+  await assert.rejects(aggregateChatStream(body, 1e6, cut), (e: any) => e.code === 'PROVIDER_STREAM_IDLE')
+  assert.equal(cut.content.toString(), 'Up to here')
+  assert.equal(cut.costUsd, 0.000042)
+})
+
+test('readable reasoning: the summary, without the encrypted copy Venice adds for OpenAI\'s models', () => {
+  const blob = 'gAAAAABrMSuL-xjvFuzkUsdMhuXyNhsjsW93WL39WkwGpl6XNh-_k=='
+  const enc = `\n\n__ENCRYPTED_REASONING__id=rs_0a68\n${blob}`
+  assert.equal(readableReasoning(`**One**\n\nFirst.${enc}`), '**One**\n\nFirst.')
+  assert.equal(readableReasoning(`**One**\n\nFirst.${enc}\n\n**Two**\n\nThen.${enc}`), '**One**\n\nFirst.\n\n**Two**\n\nThen.')
+  assert.equal(readableReasoning(enc), '')
+  assert.equal(readableReasoning(enc.trimStart()), '', 'no summary at all: a short reasoning')
+  const several = `__ENCRYPTED_REASONING__v1:${JSON.stringify({ format: 'openai-responses-v1', items: [{ id: 'rs_1', content: blob }, { id: 'rs_2', content: blob }] })}`
+  assert.equal(readableReasoning(`**One**\n\nFirst.\n\n${several}`), '**One**\n\nFirst.', 'the format of several blocks')
+  assert.equal(readableReasoning(`One.${enc.slice(0, -50)}`), 'One.', 'cut in the middle of the block')
+  assert.equal(readableReasoning('One.\n\n__ENCRYPTED_REASONING__id=rs_1\nNext step'), 'One.\nNext step', 'a line of text is not a block')
+  assert.equal(readableReasoning('Plain, as most models send it.'), 'Plain, as most models send it.')
+  assert.equal(readableReasoning(undefined), '')
+  // A model can write anything: the time must follow the length, not its square (13 s on the first of these).
+  const started = Date.now()
+  for (const text of ['\n'.repeat(1e5), ' '.repeat(1e5) + 'x', enc.repeat(2000)]) readableReasoning(text)
+  assert.ok(Date.now() - started < 1000)
+})
+
+test('a streamed answer is bounded by what it holds, not by the envelope of each token', async () => {
+  const from = (events: unknown[]) =>
+    new ReadableStream<Uint8Array>({
+      start(c) {
+        for (const e of events) c.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(e)}\n\n`))
+        c.close()
+      },
+    })
+  const token = (delta: unknown) => ({ id: 'x'.repeat(200), choices: [{ index: 0, delta }] })
+  const end = { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }
+  const long = await aggregateChatStream(from([...Array(500)].map(() => token({ content: 'ab' })).concat(end as any)), 1000)
+  assert.equal((long.completion.choices as any)[0].message.content.length, 1000, '100 KB received for 1 000 characters')
+  for (const delta of [{ content: 'abc' }, { reasoning_content: 'abc' }, { tool_calls: [{ index: 0, function: { arguments: 'abc' } }] }]) {
+    await assert.rejects(aggregateChatStream(from([...Array(500)].map(() => token(delta))), 1000), (e: any) => e.code === 'RESPONSE_TOO_LARGE')
+  }
+  // A line that never ends is held too.
+  const line = new ReadableStream<Uint8Array>({ start: (c) => c.enqueue(new TextEncoder().encode(`data: ${'x'.repeat(2000)}`)) })
+  await assert.rejects(aggregateChatStream(line, 1000), (e: any) => e.code === 'RESPONSE_TOO_LARGE')
 })
 
 test('mime sniffing', () => {

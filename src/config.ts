@@ -37,6 +37,12 @@ export interface Config {
   defaultChatModel: string
   outputDir: string | undefined
   timeoutMs: number
+  /** Chat: longest silence accepted before or between two pieces of an answer. Not a limit on the whole answer. */
+  chatSilenceMs: number
+  /** Chat: the longest an answer is followed, whatever it sends. */
+  chatMaxMs: number
+  /** Chat: seconds a call waits before it hands back a job_id. Undefined: by client (see answers.ts). */
+  chatWaitSeconds: number | undefined
   maxJsonBytes: number
   maxMediaBytes: number
   maxVideoBytes: number
@@ -127,6 +133,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     defaultChatModel: env.CARPE_DEFAULT_CHAT_MODEL?.trim() || 'deepseek-v4-flash',
     outputDir: env.CARPE_OUTPUT_DIR?.trim() || undefined,
     timeoutMs: num(env.CARPE_HTTP_TIMEOUT_MS, 120_000, { min: 1000 }),
+    // Just under the 300 s after which Node's fetch gives up on its own, with a message nobody can act on.
+    chatSilenceMs: Math.min(num(env.CARPE_CHAT_SILENCE_MS, 295_000, { min: 1000 }), 295_000),
+    // The operator ends a stream after an hour: this is for one that would not.
+    // At most a day: past ~24.8 days a Node timer fires at once.
+    chatMaxMs: Math.min(Math.round(num(env.CARPE_CHAT_MAX_MS, 65 * 60_000, { min: 1000 })), 24 * 3600_000),
+    chatWaitSeconds: optionalNum(env.CARPE_CHAT_WAIT_SECONDS) && Math.min(optionalNum(env.CARPE_CHAT_WAIT_SECONDS)!, 600),
     maxJsonBytes: 16 * MiB,
     maxMediaBytes: num(env.CARPE_MAX_MEDIA_BYTES, 32 * MiB, { min: 1024 }),
     maxVideoBytes: num(env.CARPE_MAX_VIDEO_BYTES, 64 * MiB, { min: 1024 }),

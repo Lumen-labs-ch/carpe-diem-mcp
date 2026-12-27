@@ -24,8 +24,10 @@ services:
     #   request bodies: 64 MB (CARPE_MCP_BODY_BUDGET_MB) × ~6.7 in flight ~430 MiB
     #   media store: 256 MiB (CARPE_MCP_MEDIA_STORE_MB), outside the V8 heap,
     #     ×2 at worst while downloads without Content-Length are joined    ~512 MiB
-    #   total ~1277 MiB, under 1.5 GiB with ~260 MiB of headroom.
-    # The V8 heap (sessions + parsed bodies, ~350 MiB at most) is capped explicitly, with the same value as
+    #   chat answers: in progress (~90), kept (~22, CARPE_MCP_ANSWERS_MB), and
+    #     their requests (38 MiB, held twice by Node until the end)       ~188 MiB
+    #   total ~1465 MiB, under 1.5 GiB with ~70 MiB of headroom.
+    # The V8 heap (sessions + parsed bodies + answers, ~445 MiB at most) is capped explicitly, with the same value as
     # the Dockerfile's default; the media store is not in it. Raising a budget means raising mem_limit by
     # what it costs (bodies: ~6.7 × the MB added; store: ×2) and, for sessions or bodies, the heap too.
     mem_limit: 1536m

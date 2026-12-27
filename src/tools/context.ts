@@ -1,6 +1,7 @@
 import type { ZodRawShape } from 'zod'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import type { Config, Surface } from '../config.js'
+import type { ChatAnswers } from '../answers.js'
 import type { CallMeta, CarpeClient, CarpeResponse, RequestOptions } from '../carpe-client.js'
 import type { Estimator, SpendGuard } from '../spend-guard.js'
 import { basename } from 'node:path'
@@ -15,6 +16,10 @@ export interface ToolContext {
   guard: SpendGuard
   estimator: Estimator
   media: MediaPolicy
+  /** Chat answers in progress or kept (shared by the sessions of a process, each owner seeing their own). */
+  answers: ChatAnswers
+  /** The name the connected client gave itself, once it has. */
+  clientName?: () => string | undefined
 }
 
 export interface ToolExtra {
