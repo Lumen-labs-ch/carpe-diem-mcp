@@ -2,7 +2,7 @@
 
 One container running `carpe-diem-mcp --remote`, behind the host's Nginx, on the VPS that serves the Carpe Diem website. Lot B4 of `docs/CARPE_DIEM_PLAN_mcp-heberge.md` (Carpe-diem- repository).
 
-The server holds no credential and no durable data: each user's OAuth access token is checked on every request and relayed to the operator, which maps it to that connector's own `cdm_` key. It can be rebuilt and replaced at any time; sessions are in memory, so a restart only makes clients re-initialize. The one thing a restart loses is the temporary media store: outputs too large to return inline, kept in memory for an hour and served at `https://mcp.carpe-diem.xyz/media/<id>` (see the main README, "Paid outputs are never thrown away"). Their links stop working (`404`) after a restart.
+The server holds no credential and no durable data: each user's OAuth access token is checked on every request and relayed to the operator, which maps it to that connector's own `cdm_` key. It can be rebuilt and replaced at any time; sessions are in memory, so a restart only makes clients re-initialize. A restart loses two things: the chat answers in progress or kept to be read later, and the temporary media store: outputs too large to return inline, kept in memory for an hour and served at `https://mcp.carpe-diem.xyz/media/<id>` (see the main README, "Paid outputs are never thrown away"). Their links stop working (`404`) after a restart.
 
 ## Prerequisites
 
@@ -125,9 +125,12 @@ Then the end-to-end checks of lot B6 (MCP Inspector in OAuth mode, a real claude
 | Live sessions (`CARPE_MCP_MAX_SESSIONS`) | 200 | 200 sessions: RSS +210 MiB (~1.05 MiB each), ~660 KiB of heap each | ~210 MiB |
 | Request bodies being processed (`CARPE_MCP_BODY_BUDGET_MB`) | 64 MB | `carpe_transcribe` of a 19 MiB file (25.3 MiB body): ~160–167 MiB RSS each, 2 to 4 at once (~195 for the very first call, which also loads code); a 38.7 MiB video input passed through to the operator: ~200–220 MiB each. So ~6.7 × the body size, heap ≤ 3 × | 64 MB × 6.7 ≈ 430 MiB |
 | Media store (`CARPE_MCP_MEDIA_STORE_MB`, outside the heap) | 256 MiB | stored outputs and the room held for downloads in flight; a download read without `Content-Length` is held twice for a moment while its chunks are joined | 2 × 256 = 512 MiB |
-| **Total** | | | **~1277 MiB of 1536** (~260 MiB of headroom) |
+| Chat answers in progress | 50, 16 million characters in all | in-process, Linux: 50 answers of 84 000 tokens being written, at that limit: RSS +86 MiB (heap +17) | ~90 MiB |
+| Finished answers kept (`CARPE_MCP_ANSWERS_MB`) | 32 MiB | counted twice what plain text costs (two bytes a character): heap +15, RSS +22 | ~22 MiB |
+| Requests of the answers in progress | 32 MiB, and up to 48 small ones (128 KiB) | Node's `fetch` holds a request twice until its response ends: 20 requests of 2 MiB, +83 MiB | 2 × 38 = 76 MiB |
+| **Total** | | | **~1465 MiB of 1536** (~70 MiB of headroom) |
 
-Heap at most: ~40 (baseline) + ~130 (sessions) + ~185 (bodies, 3 × 61 MiB) ≈ 355 MiB, under the 576 MiB cap. The value count bounds what a body of small JSON values holds (see the main README, `CARPE_MCP_MAX_JSON_VALUES`: ~6 MiB at the limit, charged to the body budget).
+Heap at most: ~40 (baseline) + ~130 (sessions) + ~185 (bodies, 3 × 61 MiB) + ~70 (chat answers and their requests; ~90 for text that is not Latin) ≈ 445 MiB, under the 576 MiB cap. The value count bounds what a body of small JSON values holds (see the main README, `CARPE_MCP_MAX_JSON_VALUES`: ~6 MiB at the limit, charged to the body budget).
 
 With the previous defaults (128 MB of bodies, `mem_limit: 1g`), four accounts each sending a 19 MiB transcription (100 MB, within the budget) took the process to ~950 MiB RSS with 200 sessions, before any media stored: the container was killed. Raising a budget means raising `mem_limit` by what it costs (bodies: ~6.7 × the MB added; media store: 2 × the MiB added) and, for sessions or bodies, `--max-old-space-size` too (in `compose.yml`).
 
@@ -218,7 +221,7 @@ echo "still not healthy: docker compose logs carpe-mcp"; exit 1
 )
 ```
 
-A restart (update or rollback) empties the temporary media store: its links answer `404` afterwards.
+A restart (update or rollback) empties the temporary media store: its links answer `404` afterwards. It also cuts the chat answers being written, which are billed all the same. In the logs, each `carpe_chat` line with the outcome `running` is followed by an `answer` line when that answer ends: fewer `answer` lines than `running` ones means a model is still writing.
 
 ## Hardening in place
 

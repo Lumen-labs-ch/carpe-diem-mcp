@@ -60,7 +60,7 @@ test('x402: live challenges validate against the pinned USDC and escrow', async 
 
 test('errors: unknown model and missing auth come back normalised', async () => {
   await assert.rejects(
-    client.request({ method: 'POST', path: '/v1/x402/chat/completions', auth: 'none', retry: 'none', json: { model: 'no-such-model-xyz', messages: [] } }),
+    client.request({ method: 'POST', path: '/v1/x402/chat/completions', auth: 'none', retry: 'none', json: { model: 'no-such-model-xyz', messages: [{ role: 'user', content: 'x' }] } }),
     (e: unknown) => e instanceof CarpeError && e.code === 'INVALID_MODEL',
   )
   await assert.rejects(client.request({ path: '/v1/credits', auth: 'optional', retry: 'none' }), (e: unknown) => e instanceof CarpeError && e.code === 'AUTH_REQUIRED')

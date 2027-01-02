@@ -248,6 +248,8 @@ export async function startMockCarpe(): Promise<MockCarpe> {
           return send(res, 402, { error: 'bad permit', code: 'X402_INVALID' })
         }
         if (BigInt(value) < BigInt(x402.billedMicros + x402.pricedMicros)) return send(res, 402, { error: 'authorized budget exhausted', code: 'X402_INVALID' })
+        // The x402 routes answer whole: a slow model says nothing until its end.
+        if (body?.model === 'slow') await new Promise((r) => setTimeout(r, 1300))
         x402.payer = owner
         x402.billedMicros += x402.pricedMicros
         bump('x402-paid')

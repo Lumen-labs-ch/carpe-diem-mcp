@@ -23,7 +23,7 @@ const ACCOUNT_TOOLS: ReadonlySet<string> = new Set([
 ])
 
 /** Free, but they fetch the results of paid jobs with the user's credential. */
-const JOB_TOOLS: ReadonlySet<string> = new Set(['carpe_image_status', 'carpe_video_status', 'carpe_music_status'])
+const JOB_TOOLS: ReadonlySet<string> = new Set(['carpe_chat_status', 'carpe_image_status', 'carpe_video_status', 'carpe_music_status'])
 
 /** The scope a tool needs, or undefined for free catalogue tools (models, prices, quotes, status). */
 export function requiredScope(tool: { name: string; paid: boolean }): string | undefined {

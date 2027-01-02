@@ -19,6 +19,7 @@ import { TokenBucket } from '../src/remote/users.js'
 import { createRemoteApp, type RemoteApp } from '../src/transports/remote.js'
 import { startIssuer, type MintOptions, type TestIssuer } from './helpers/issuer.js'
 import { BIG_MP3, GIANT_PNG, KEY, MP4, startMockCarpe, type MockCarpe } from './helpers/mock-carpe.js'
+import { startScriptedOperator, within } from './helpers/scripted-operator.js'
 import { MediaStore } from '../src/remote/media-store.js'
 import { countJsonValues } from '../src/remote/json-values.js'
 import { subHasher } from '../src/remote/log.js'
@@ -248,7 +249,7 @@ describe('scopes', () => {
     const { client, transport } = await connect(srv, t)
     const names = (await client.listTools()).tools.map((x) => x.name)
     assert.ok(names.includes('carpe_balance') && names.includes('carpe_quote') && names.includes('carpe_list_models'))
-    for (const n of ['carpe_chat', 'carpe_image_generate', 'carpe_video_generate', 'carpe_video_status', 'carpe_tts']) assert.ok(!names.includes(n), n)
+    for (const n of ['carpe_chat', 'carpe_chat_status', 'carpe_image_generate', 'carpe_video_generate', 'carpe_video_status', 'carpe_tts']) assert.ok(!names.includes(n), n)
     assert.equal((await call(client, 'carpe_balance')).isError, false)
 
     const res = await rpc(srv, t, toolCall('carpe_chat', { prompt: 'hi' }), transport.sessionId)
@@ -285,7 +286,7 @@ describe('scopes', () => {
     const names = (await client.listTools()).tools.map((x) => x.name)
     for (const n of ['carpe_revoke_this_key', 'carpe_voice_clone', 'carpe_x402_status', 'carpe_topup_link']) assert.ok(!names.includes(n), n)
     assert.ok(names.includes('carpe_session_spend'))
-    assert.equal(names.length, 29)
+    assert.equal(names.length, 30)
     const r = await client.callTool({ name: 'carpe_revoke_this_key', arguments: { confirm: 'REVOKE' } }).catch((e) => ({ isError: true, e }))
     assert.equal((r as any).isError, true)
     assert.ok(!mock.calls.some((c) => c.path === '/v1/keys/self/revoke'))
@@ -1127,6 +1128,116 @@ describe('temporary media store', () => {
       () => createRemoteApp({ cfg: loadConfig({ CARPE_MCP_REMOTE: '1', CARPE_MAX_VIDEO_BYTES: String(100 * MiB) }), remote: loadRemoteConfig({ CARPE_MCP_MEDIA_STORE_MB: '64' }), log: () => undefined }),
       /CARPE_MCP_MEDIA_STORE_MB must be at least 100/,
     )
+  })
+})
+
+describe('chat answers longer than a tool call', () => {
+  const MODEL = 'openai-gpt-63-astra'
+  const start = (client: Client, args: Record<string, unknown> = {}) => call(client, 'carpe_chat', { prompt: 'SECRET-PROMPT', model: MODEL, wait_seconds: 0, ...args })
+
+  test('an answer outlives its session, is read by its user only, and its end is logged without its content', async () => {
+    const op = await startScriptedOperator()
+    const r = await startRemote({ CARPE_TEST_BASE_URL: op.base })
+    try {
+      const ann = await tokenFor(r, { sub: 'ann' })
+      const bob = await tokenFor(r, { sub: 'bob' })
+      const first = await connect(r, ann)
+      const { job_id } = (await start(first.client)).structured
+      const chat = await op.next()
+      assert.equal(chat.headers.authorization, `Bearer ${ann}`)
+      await first.transport.terminateSession()
+      await first.client.close()
+
+      const b = await connect(r, bob)
+      assert.equal((await call(b.client, 'carpe_chat_status', { job_id })).structured.error.code, 'JOB_NOT_FOUND')
+      assert.deepEqual((await call(b.client, 'carpe_chat_status')).structured.answers, [])
+
+      const again = await connect(r, ann)
+      const reading = call(again.client, 'carpe_chat_status', { job_id })
+      chat.finish('SECRET-ANSWER', 107_000)
+      const out = await reading
+      assert.equal(out.structured.content, 'SECRET-ANSWER')
+      assert.equal(out.structured.cost.usd, 0.107)
+      assert.equal((await call(again.client, 'carpe_session_spend')).structured.spent_usd, 0.107)
+
+      assert.equal(r.logs.find((e) => e.event === 'tool' && e.tool === 'carpe_chat')!.outcome, 'running')
+      const end = r.logs.find((e) => e.event === 'answer')!
+      assert.equal(end.outcome, 'ok')
+      assert.equal(typeof end.ms, 'number')
+      assert.equal(end.user, subHasher('test-salt')('ann'))
+      for (const leak of ['SECRET', job_id, MODEL]) assert.ok(!JSON.stringify(r.logs).includes(leak), `log leaks ${leak}`)
+      await b.client.close()
+      await again.client.close()
+    } finally {
+      await r.close()
+      await op.close()
+    }
+  })
+
+  test('a session closed while its call waits (another one took its place) does not stop the model', async () => {
+    const op = await startScriptedOperator()
+    const r = await startRemote({ CARPE_TEST_BASE_URL: op.base, CARPE_MCP_MAX_SESSIONS_PER_USER: '1' })
+    try {
+      const t = await tokenFor(r, { sub: 'two-windows' })
+      const one = await connect(r, t)
+      const lost = start(one.client, { wait_seconds: 30 }).catch((e) => e)
+      const chat = await op.next()
+      chat.text('Not ')
+      const two = await connect(r, t)
+      assert.equal(r.remote.sessions.size, 1)
+      chat.finish('lost', 10)
+      const [a] = (await call(two.client, 'carpe_chat_status')).structured.answers
+      assert.equal((await call(two.client, 'carpe_chat_status', { job_id: a.job_id })).structured.content, 'Not lost')
+      await one.client.close()
+      await two.client.close()
+      await lost
+    } finally {
+      await r.close()
+      await op.close()
+    }
+  })
+
+  test('answers in progress are capped per user, those whose call has returned included', async () => {
+    const op = await startScriptedOperator()
+    const r = await startRemote({ CARPE_TEST_BASE_URL: op.base, CARPE_MCP_MAX_INFLIGHT_PER_USER: '2' })
+    try {
+      const a = await connect(r, await tokenFor(r, { sub: 'busy' }))
+      await start(a.client)
+      await start(a.client)
+      const refused = await start(a.client)
+      assert.equal(refused.structured.error.code, 'TOO_MANY_ANSWERS')
+      assert.equal(op.chats.length, 2, 'refused before anything is sent')
+      const b = await connect(r, await tokenFor(r, { sub: 'calm' }))
+      assert.equal((await start(b.client)).structured.status, 'running')
+      ;(await op.next()).finish('one', 10)
+      await new Promise((ok) => setTimeout(ok, 50))
+      assert.equal((await start(a.client)).structured.status, 'running', 'a finished one makes room')
+      await a.client.close()
+      await b.client.close()
+    } finally {
+      await r.close()
+      await op.close()
+    }
+  })
+
+  test('a stopped server stops the models it was reading', async () => {
+    const op = await startScriptedOperator()
+    const r = await startRemote({ CARPE_TEST_BASE_URL: op.base })
+    const a = await connect(r, await tokenFor(r, { sub: 'last' }))
+    await start(a.client)
+    const chat = await op.next()
+    await a.client.close()
+    await r.close()
+    await within(chat.closed)
+    await op.close()
+  })
+
+  test('the memory kept for answers is configurable, a quarter of it per user', async () => {
+    const r = await startRemote({ CARPE_MCP_ANSWERS_MB: '8' })
+    const MiB = 1024 * 1024
+    assert.deepEqual(r.remote.answers.limits, { runningPerOwner: 4, running: 50, requestBytesPerOwner: 21 * MiB, requestBytes: 32 * MiB, held: 16 * MiB, bytesPerOwner: 2 * MiB, bytes: 8 * MiB })
+    await r.close()
+    assert.throws(() => loadRemoteConfig({ CARPE_MCP_ANSWERS_MB: '1' }), ConfigError)
   })
 })
 

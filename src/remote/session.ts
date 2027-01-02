@@ -7,6 +7,7 @@
  */
 import type { McpServer, RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
+import { ChatAnswers } from '../answers.js'
 import { CarpeClient, type PublicReadCache } from '../carpe-client.js'
 import type { Config } from '../config.js'
 import { LocalRefusal } from '../errors.js'
@@ -36,6 +37,8 @@ export interface RemoteSessionOptions {
   store?: MediaStore
   /** Shared cache of the public catalogue reads. */
   publicReads?: PublicReadCache
+  /** Chat answers in progress or kept, each user (`user`) seeing their own: they outlive the session. */
+  answers: ChatAnswers
 }
 
 export interface RemoteMcp {
@@ -57,6 +60,7 @@ export function buildRemoteServer(opts: RemoteSessionOptions): RemoteMcp {
       return opts.guard()
     },
     media: { allowLocalFiles: false, outputDir: undefined, maxInputBytes: cfg.maxMediaBytes, remote: true, store: opts.store, owner: opts.user },
+    answers: opts.answers,
   }
   const tools = buildTools(ctx).filter((t) => !REMOTE_REMOVED_TOOLS.has(t.name))
 
@@ -76,12 +80,15 @@ export function buildRemoteServer(opts: RemoteSessionOptions): RemoteMcp {
         }
       }
       const code = result.isError ? safeCode((result.structuredContent as { error?: { code?: unknown } } | undefined)?.error?.code) ?? 'ERROR' : undefined
-      opts.log({ event: 'tool', tool: t.name, outcome: result.isError ? 'error' : 'ok', ...(code ? { code } : {}), ms: Date.now() - started, user: opts.user })
+      // `running`: the answer goes on without its call; an `answer` line says how it ends.
+      const running = t.name === 'carpe_chat' && result.structuredContent?.status === 'running'
+      opts.log({ event: 'tool', tool: t.name, outcome: result.isError ? 'error' : running ? 'running' : 'ok', ...(code ? { code } : {}), ms: Date.now() - started, user: opts.user })
       return result
     }
   }
 
   const { server, registered } = createMcpServer(cfg, tools, client, wrap)
+  ctx.clientName = () => server.server.getClientVersion()?.name
   const scopeOf = new Map(tools.map((t) => [t.name, requiredScope(t)]))
   let current = ''
   const applyScopes = (scopes: readonly string[]) => {
@@ -110,6 +117,7 @@ export function remoteToolScopes(cfg: Config, estimator: Estimator): Map<string,
       throw new Error('not used')
     },
     media: { allowLocalFiles: false, outputDir: undefined, maxInputBytes: cfg.maxMediaBytes, remote: true },
+    answers: new ChatAnswers(),
   }
   return new Map(buildTools(ctx).filter((t) => !REMOTE_REMOVED_TOOLS.has(t.name)).map((t) => [t.name, requiredScope(t)]))
 }

@@ -2,6 +2,7 @@
  * Build a configured MCP server. Pure factory: transports live in src/transports/.
  */
 import { McpServer, type RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js'
+import { ChatAnswers } from './answers.js'
 import { CarpeClient } from './carpe-client.js'
 import { loadConfig, paymentMode, type Config } from './config.js'
 import { buildPrompts } from './prompts.js'
@@ -9,7 +10,7 @@ import { buildResources } from './resources.js'
 import { Estimator, SpendGuard } from './spend-guard.js'
 import { TOOL_ANNOTATIONS } from './tools/annotations.js'
 import { buildTools } from './tools/index.js'
-import type { ToolDef } from './tools/context.js'
+import type { ToolContext, ToolDef } from './tools/context.js'
 import { X402Session, type X402Deps } from './x402/session.js'
 
 export interface BuildOptions {
@@ -28,7 +29,11 @@ export interface BuiltServer {
   client: CarpeClient
   guard: SpendGuard
   tools: ToolDef[]
+  answers: ChatAnswers
 }
+
+/** Read by the model at every session: what to do with an answer longer than a tool call. */
+const LONG_ANSWERS = 'A carpe_chat answer not finished in time comes back as status "running" with a job_id: read it with carpe_chat_status, never by sending the request again (it would be billed twice).'
 
 export function instructions(cfg: Config): string {
   const mode = paymentMode(cfg)
@@ -38,6 +43,7 @@ export function instructions(cfg: Config): string {
       'Two API surfaces, chosen per call with route: "carpe" = /v1, served only by Carpe inside its TEE (private); "router" = /router, the cheapest market, which may be outside a TEE (each result says route_used and tee).',
       'Use carpe_quote before expensive text calls, carpe_model_details for model constraints, carpe_balance for funds. Results report the exact cost billed.',
       `Payment: the signed-in Carpe Diem account, through this connector's own key and within the daily cap chosen when connecting${cfg.maxPerCallUsd > 0 ? `. Per-call guard: max $${cfg.maxPerCallUsd}` : ', the only spending limit (no per-call limit)'}.`,
+      LONG_ANSWERS,
       'Media inputs: https:// URLs or data: URIs only. Large outputs come back as short-lived links.',
     ].join(' ')
   }
@@ -45,36 +51,41 @@ export function instructions(cfg: Config): string {
     'Carpe Diem MCP: Venice AI models (text, image, video, audio, music, embeddings, web search) bought on the Carpe Diem marketplace, usually below Venice list prices.',
     'Two API surfaces, chosen per call with route: "carpe" = /v1, served only by Carpe inside its TEE (private); "router" = /router, the cheapest market, which may be outside a TEE (each result says route_used and tee).',
     'Use carpe_quote before expensive text calls, carpe_model_details for model constraints, carpe_balance for funds. Results report the exact cost billed.',
+    LONG_ANSWERS,
     `Payment: ${mode === 'api_key' ? 'API key' : mode === 'x402' ? 'x402 wallet permit (pay per call, hard budget)' : 'none configured — paid tools will refuse; set CARPE_API_KEY'}. Spend guard: max $${cfg.maxPerCallUsd} per call, $${cfg.maxSpendUsd} per session (0 = no limit).`,
   ].join(' ')
 }
 
-/** The stateful part — payment session, spend guard, estimator — shared by every MCP session of a process. */
+/** The stateful part — payment session, spend guard, estimator, chat answers — shared by every MCP session of a process. */
 export interface ServerCore {
   cfg: Config
   client: CarpeClient
   guard: SpendGuard
   estimator: Estimator
+  answers: ChatAnswers
 }
 
 export function buildCore(opts: Omit<BuildOptions, 'allowLocalFiles' | 'core'> = {}): ServerCore {
   const cfg = opts.config ?? loadConfig()
   const x402 = paymentMode(cfg) === 'x402' ? new X402Session(cfg, opts.x402Deps) : undefined
   const client = new CarpeClient(cfg, x402, opts.fetchImpl)
-  return { cfg, client, guard: new SpendGuard(cfg), estimator: new Estimator(client) }
+  return { cfg, client, guard: new SpendGuard(cfg), estimator: new Estimator(client), answers: new ChatAnswers() }
 }
 
 export function buildServer(opts: BuildOptions = {}): BuiltServer {
-  const { cfg, client, guard, estimator } = opts.core ?? buildCore(opts)
-  const tools = buildTools({
+  const { cfg, client, guard, estimator, answers } = opts.core ?? buildCore(opts)
+  const ctx: ToolContext = {
     client,
     cfg,
     guard,
     estimator,
     media: { allowLocalFiles: opts.allowLocalFiles ?? true, outputDir: cfg.outputDir, maxInputBytes: cfg.maxMediaBytes },
-  })
+    answers,
+  }
+  const tools = buildTools(ctx)
   const { server } = createMcpServer(cfg, tools, client)
-  return { server, client, guard, tools }
+  ctx.clientName = () => server.server.getClientVersion()?.name
+  return { server, client, guard, tools, answers }
 }
 
 /** Register tools, resources and prompts on a new McpServer. `wrap` decorates every tool handler (remote mode). */

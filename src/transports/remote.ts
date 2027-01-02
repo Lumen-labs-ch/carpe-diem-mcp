@@ -26,12 +26,13 @@ import { InsufficientScopeError, InvalidTokenError } from '@modelcontextprotocol
 import type { OAuthTokenVerifier } from '@modelcontextprotocol/sdk/server/auth/provider.js'
 import type { OAuthProtectedResourceMetadata } from '@modelcontextprotocol/sdk/shared/auth.js'
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js'
+import { ChatAnswers } from '../answers.js'
 import { CarpeClient, PublicReadCache } from '../carpe-client.js'
 import { ConfigError, loadConfig, type Config } from '../config.js'
 import { MediaStore } from '../remote/media-store.js'
 import { JSON_VALUE_CHARGE_BYTES, loadRemoteConfig, MAX_BODY_BYTES, SUPPORTED_SCOPES, type RemoteConfig } from '../remote/config.js'
 import { countJsonValues } from '../remote/json-values.js'
-import { safeName, stderrLogger, subHasher, type RemoteLogger } from '../remote/log.js'
+import { safeCode, safeName, stderrLogger, subHasher, type RemoteLogger } from '../remote/log.js'
 import { REMOTE_REMOVED_TOOLS } from '../remote/policy.js'
 import { buildRemoteServer, remoteToolScopes, type RemoteMcp } from '../remote/session.js'
 import { JwtAccessTokenVerifier } from '../remote/token.js'
@@ -41,6 +42,16 @@ import { Estimator } from '../spend-guard.js'
 import { TOOL_ANNOTATIONS } from '../tools/annotations.js'
 
 const SESSION_TTL_MS = 30 * 60 * 1000
+/** Chat answers in progress at once, all users together: they outlive their call, by minutes. */
+const MAX_ANSWERS = 50
+/**
+ * Bytes of their requests, which stay in memory (twice, by Node's fetch) until the answer ends: per user, the
+ * largest the operator accepts for a chat (20 MiB). When the total is reached, only the large ones are refused.
+ */
+const ANSWER_REQUESTS_PER_USER = 21 * 1024 * 1024
+const ANSWER_REQUESTS = 32 * 1024 * 1024
+/** Characters received of all the answers in progress: ~4 million tokens. A long answer is ~100 000 characters. */
+const ANSWER_CHARACTERS = 16 * 1024 * 1024
 
 interface RemoteSession {
   transport: StreamableHTTPServerTransport
@@ -77,6 +88,8 @@ export interface RemoteApp {
   users: UserRegistry
   /** Temporary media (tests). */
   store: MediaStore
+  /** Chat answers in progress or kept (tests). */
+  answers: ChatAnswers
   close: () => Promise<void>
 }
 
@@ -136,6 +149,22 @@ export function createRemoteApp(opts: RemoteAppOptions = {}): RemoteApp {
     throw new ConfigError(`CARPE_MCP_MEDIA_STORE_PER_USER_MB must be at least ${Math.ceil(largestOutput / 1048576)} (the largest single output).`)
   }
   const store = new MediaStore(rc.mediaStoreBytes, rc.resource, undefined, undefined, Math.min(rc.mediaStorePerUserBytes, rc.mediaStoreBytes))
+  const answers = new ChatAnswers(
+    {
+      runningPerOwner: rc.maxInflightPerUser,
+      running: MAX_ANSWERS,
+      requestBytesPerOwner: ANSWER_REQUESTS_PER_USER,
+      requestBytes: ANSWER_REQUESTS,
+      held: ANSWER_CHARACTERS,
+      bytesPerOwner: Math.floor(rc.answersBytes / 4),
+      bytes: rc.answersBytes,
+    },
+    // Its call was logged when it returned the job_id: this is how the answer itself ended.
+    (a) => {
+      const code = a.result?.isError ? safeCode((a.result.structuredContent as { error?: { code?: unknown } } | undefined)?.error?.code) ?? 'ERROR' : undefined
+      log({ event: 'answer', outcome: code ? 'error' : 'ok', ...(code ? { code } : {}), ms: a.endedAt! - a.startedAt, user: a.owner })
+    },
+  )
   // Shared by every user, and harmless: it only reads public prices and quotes, with no credential.
   // Public catalogue reads, shared by the estimator and every session for 60 s (one anonymous operator bucket).
   const publicReads = new PublicReadCache(60_000)
@@ -442,6 +471,7 @@ export function createRemoteApp(opts: RemoteAppOptions = {}): RemoteApp {
         fetchImpl: opts.fetchImpl,
         store,
         publicReads,
+        answers,
       })
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => randomUUID(),
@@ -514,6 +544,7 @@ export function createRemoteApp(opts: RemoteAppOptions = {}): RemoteApp {
     users.sweep(now)
     dead.sweep(now)
     store.sweep(now)
+    answers.sweep(now)
   }, 60_000)
   sweep.unref()
 
@@ -522,10 +553,12 @@ export function createRemoteApp(opts: RemoteAppOptions = {}): RemoteApp {
     sessions,
     users,
     store,
+    answers,
     close: async () => {
       clearInterval(sweep)
       for (const id of [...sessions.keys()]) closeSession(id)
       store.clear()
+      answers.close()
     },
   }
 }
